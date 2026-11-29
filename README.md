@@ -1,0 +1,85 @@
+# ESP32 Wi-Fi Radar
+
+An M5Stack CoreS3 that senses people moving in a room through Wi-Fi alone: no camera, no
+microphone, no motion sensor (the CoreS3 SE has none of those). It doesn't connect to
+anything and needs no passwords. It uses the Wi-Fi links between itself and your own
+routers and phone hotspot, and notices when a body disturbs them.
+
+It was written with an AI coding assistant, which found that the ESP32-S3 exposes Wi-Fi
+channel state information, worked out how to get a steady stream of it without connecting
+to a network, and tested it on the device.
+
+## How it works
+
+- **Channel state information (CSI).** Wi-Fi frames (802.11g and later) start with a known
+  pattern, and the receiver measures how each of the 64 sub-frequencies (sub-carriers) in
+  it arrived. The ESP32-S3 hands those measurements to the program. A person moving near
+  the path between transmitter and receiver changes how the signal bounces around the room,
+  so the sub-carriers' strengths start to fluctuate.
+- **Making your routers talk.** Routers mostly send beacons, and beacons go out in the old
+  802.11b format at 1 Mbps, which carries no CSI: listening to the networks around you
+  gave 8 usable readings in 12 seconds. So every 15 ms the CoreS3 sends each of your
+  routers a small frame addressed to it (a probe request, the "are you there?" a device
+  sends before joining). The router acknowledges each one straight away, and unlike a
+  beacon, the acknowledgement carries CSI. No connection or password is involved.
+- **Several paths.** It visits each chosen network in turn, 200 ms on each one's channel,
+  so each router gives a separate path across the room, about 20 to 60 readings a second
+  each.
+- **Movement.** For each path: how much each sub-carrier's strength has varied over the
+  last 2 seconds, relative to its level, averaged across sub-carriers. Each path learns its
+  own still level for 3 seconds after it starts (keep still), and the screen says
+  **I see you!** when any path goes well above it (half as much again, and at least 1.5
+  more). A bar per path shows its movement against its threshold.
+
+### How well does it work?
+
+First tests on a CoreS3 SE at home, with two routers and a phone hotspot:
+
+- Each path gets about 30 to 60 readings a second.
+- With nothing moving, the movement score sits steady at about 3. A hand waved between
+  the CoreS3 and a phone half a metre away pushes it to 10 to 20.
+- **Where you move matters.** Movement across the line between the CoreS3 and a router
+  shows clearly; off to the side it barely registers. Spread the routers or hotspot around
+  the room.
+- **Walking around the room shows up strongly:** on the hotspot's path the score went from
+  about 2 standing still to peaks over 40 while walking.
+- **Busy rooms.** Every person and phone nearby disturbs the paths, so in a crowd it will
+  see movement most of the time.
+
+### What it costs the Wi-Fi
+
+Estimates from the frame sizes and rates, not measurements: each router gets about 20 to 35
+tiny frames a second on average (13 in each 200 ms visit), a few kilobytes a second, and
+well under 1% of the channel's airtime. Ten to fifteen CoreS3s in one room would use a few
+per cent of a channel even if they all picked the same one. Being poked keeps a phone's Wi-Fi awake, so a hotspot's battery will
+drain faster than when idle.
+
+**Only choose networks you own.** The CoreS3 sends frames to every router you pick, many
+times a second.
+
+## Run it
+
+Needs an M5Stack CoreS3 or CoreS3 SE and [PlatformIO](https://platformio.org). From
+`firmware/`:
+
+```bash
+pio run -t upload
+```
+
+1. On the first start it lists the 2.4 GHz networks in range, strongest first. Tap your own
+   (up to 4: a router, a phone hotspot) and press **Start**. It saves the choice and
+   restarts into the radar.
+2. Keep still for the first 3 seconds while it learns the quiet level.
+3. Move between the CoreS3 and your routers and watch the bars and the "I see you!" box.
+
+**Recalibrate** learns the quiet level again (keep still). **Networks** chooses again. If
+none of the saved networks are in range, the list comes back up.
+
+Over serial (115200), `log` turns on a line every 100 ms with each path's movement,
+threshold and readings (off by default, so nothing piles up when no computer is reading). `shot` sends the screen to `tools/screenshot.py`, `tap X Y` touches the screen
+there, and `test` runs a cued test (keep still and walk around in turn, 10 seconds each,
+shown on the screen).
+
+## Licence
+
+MIT (`LICENSE`).
