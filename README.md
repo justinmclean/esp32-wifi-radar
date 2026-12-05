@@ -13,9 +13,10 @@ to a network, and tested it on the device.
 
 - **Channel state information (CSI).** Wi-Fi frames (802.11g and later) start with a known
   pattern, and the receiver measures how each of the 64 sub-frequencies (sub-carriers) in
-  it arrived. The ESP32-S3 hands those measurements to the program. A person moving near
-  the path between transmitter and receiver changes how the signal bounces around the room,
-  so the sub-carriers' strengths start to fluctuate.
+  it arrived. The ESP32-S3 hands those measurements to the program. The signal reaches the
+  CoreS3 by reflecting off the walls, the furniture and the people in the room, so a
+  person moving anywhere that changes those reflections makes the sub-carriers' strengths
+  fluctuate.
 - **Making your routers talk.** Routers mostly send beacons, and beacons go out in the old
   802.11b format at 1 Mbps, which carries no CSI: listening to the networks around you
   gave 8 usable readings in 12 seconds. So every 15 ms the CoreS3 sends each of your
@@ -38,9 +39,6 @@ First tests on a CoreS3 SE at home, with two routers and a phone hotspot:
 - Each path gets about 30 to 60 readings a second.
 - With nothing moving, the movement score sits steady at about 3. A hand waved between
   the CoreS3 and a phone half a metre away pushes it to 10 to 20.
-- **Where you move matters.** Movement across the line between the CoreS3 and a router
-  shows clearly; off to the side it barely registers. Spread the routers or hotspot around
-  the room.
 - **Walking around the room shows up strongly:** on the hotspot's path the score went from
   about 2 standing still to peaks over 40 while walking.
 - **Busy rooms.** Every person and phone nearby disturbs the paths, so in a crowd it will
