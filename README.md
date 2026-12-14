@@ -83,7 +83,11 @@ pio run -t upload
 
 **Cal 3 s** learns the quiet level again (keep still). **Cal 30 s** takes 30 seconds and also
 learns how much the quiet level wanders, then sets each path's threshold 3 standard
-deviations above it (at least 1). **Networks** chooses again. If none of the saved networks
+deviations above it (at least 1). Both use the median, so a few seconds of movement during
+them barely shift the result: typing through a Cal 30 s set a threshold of 7.5, where a mean
+would have given 9.5. After calibrating, the quiet level falls within seconds to any quieter
+reading and rises only slowly, so a calibration spoilt by movement corrects itself once the
+room is quiet. **Networks** chooses again. If none of the saved networks
 are in range, the list comes back up.
 
 Over serial (115200), `log` turns on a line every 100 ms with each path's movement,

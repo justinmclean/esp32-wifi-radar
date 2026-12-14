@@ -38,7 +38,7 @@ struct Path {
   uint32_t count;
   int8_t rssi;
   float baseline, sd, last;                 // sd: the still level's spread, from a 30 s calibration (else 0)
-  float calibSum, calibSq;
+  float calib[300];                         // readings during a calibration, for the median
   int calibCount;
   bool on;                                  // over its threshold, until it settles back
   uint8_t below;                            // readings in a row back under the low line
@@ -276,20 +276,31 @@ static void startCalibration(int seconds) {
   calibSpread = seconds >= 30;
   for (int i = 0; i < nPaths; i++) {
     Path &p = path[i];
-    p.calibSum = p.calibSq = 0;
     p.calibCount = 0;
     p.on = false;
     p.below = 0;
   }
 }
 
+static int byValue(const void *a, const void *b) {
+  float x = *(const float *)a, y = *(const float *)b;
+  return (x > y) - (x < y);
+}
+
+static float median(float *v, int n) {
+  qsort(v, n, sizeof *v, byValue);
+  return n % 2 ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);
+}
+
+// The median and the median distance from it, so a few seconds of movement during the
+// calibration barely shift either (a mean and standard deviation would follow them).
 static void finishCalibration() {
   for (int i = 0; i < nPaths; i++) {
     Path &p = path[i];
     if (!p.calibCount) continue;
-    float mean = p.calibSum / p.calibCount;
-    p.baseline = mean;
-    p.sd = calibSpread ? sqrtf(fmaxf(0, p.calibSq / p.calibCount - mean * mean)) : 0;
+    p.baseline = median(p.calib, p.calibCount);
+    for (int k = 0; k < p.calibCount; k++) p.calib[k] = fabsf(p.calib[k] - p.baseline);
+    p.sd = calibSpread ? 1.4826f * median(p.calib, p.calibCount) : 0;   // scaled to a standard deviation
     Serial.printf("calibrated %s: still %.2f, spread %.2f, threshold %.2f\n", p.name, p.baseline, p.sd, threshold(p));
   }
   calibN = 0;
@@ -523,7 +534,7 @@ void loop() {
     p.last = m;
     if (m >= 0) {
       if (calibN) {
-        if (calibN > CALIB_SKIP) { p.calibSum += m; p.calibSq += m * m; p.calibCount++; }
+        if (calibN > CALIB_SKIP && p.calibCount < 300) p.calib[p.calibCount++] = m;
       } else if (m > threshold(p)) {
         // How far over, in units of its own margin: 1 at the threshold, 3 for three times as far.
         p.response = fmaxf(p.response, fminf(5, (m - p.baseline) / (threshold(p) - p.baseline)));
@@ -534,7 +545,11 @@ void loop() {
       } else {
         p.below = 0;                          // between the lines: stay as it is
       }
-      if (!calibN && !p.on) p.baseline += 0.005f * (m - p.baseline);
+      // The still level falls quickly to a quieter reading (about a second), so a calibration
+      // spoilt by movement corrects itself once the room is quiet, and rises slowly, and only
+      // while nothing is seen, so someone keeping still isn't learnt as the new normal.
+      if (!calibN && m < p.baseline) p.baseline += 0.1f * (m - p.baseline);
+      else if (!calibN && !p.on) p.baseline += 0.005f * (m - p.baseline);
     }
     if (!calibN && p.on) seen = true;
     drawPath(i, m, calibN, p.on);
