@@ -8,18 +8,25 @@
 // router acknowledges each one at once, and each acknowledgement carries channel state
 // information (CSI): how strongly each Wi-Fi sub-carrier arrived. A person moving anywhere
 // near one of those paths changes it. Each path learns its own still level, and the screen
-// says "I see you!" when any path is well above it.
+// says "I see you!" when any path goes well above it, until it has settled back for a second.
+// Every 30 s it shares the time between the paths by how many readings each gives and how
+// strongly each has responded to movement, keeping at least 100 ms a visit for each.
 //
-// Recalibrate: keep still for 3 s while it learns the quiet level. Serial: "log" turns on
-// a line every 100 ms; "shot" saves the screen; "tap X Y" touches the screen there;
-// "test" runs a cued still/walk test.
+// Cal 3 s: keep still for 3 s while it learns the quiet level (also done at start). Cal 30 s:
+// keep still for 30 s; it also learns how much the quiet level wanders, and sets each path's
+// threshold from that. Serial: "log" turns on a line every 100 ms; "shot" saves the screen;
+// "tap X Y" touches the screen there; "test" runs a cued still/walk test; "cal" and "cal30"
+// calibrate.
 #include <M5Unified.h>
 #include <WiFi.h>
 #include <Preferences.h>
 #include "esp_wifi.h"
 
-enum { SUB = 64, MAXP = 4, HIST = 120 };
-static const uint32_t DWELL_MS = 200, SETTLE_MS = 15, POKE_MS = 15, WINDOW_MS = 2000;   // 15 ms: ~20 readings a second a path, light on shared Wi-Fi
+enum { SUB = 64, MAXP = 4, HIST = 120, TOP = 8 };
+static const uint32_t DWELL_MS = 200, SETTLE_MS = 15, POKE_MS = 15, WINDOW_MS = 2000;
+// Each path's share of the round, rebalanced every REBALANCE_MS: the round stays DWELL_MS a path,
+// and no path gets less than MIN_DWELL_MS, so none goes blind.
+static const uint32_t MIN_DWELL_MS = 100, REBALANCE_MS = 30000;   // 15 ms: ~20 readings a second a path, light on shared Wi-Fi
 
 struct Path {
   char name[33];
@@ -30,8 +37,14 @@ struct Path {
   int head, filled;
   uint32_t count;
   int8_t rssi;
-  float baseline, calibSum, last;
-  uint32_t lastOver;
+  float baseline, sd, last;                 // sd: the still level's spread, from a 30 s calibration (else 0)
+  float calibSum, calibSq;
+  int calibCount;
+  bool on;                                  // over its threshold, until it settles back
+  uint8_t below;                            // readings in a row back under the low line
+  volatile uint32_t dwell;                  // ms a visit, set by rebalance()
+  volatile uint32_t visitMs, visitReadings; // since the last rebalance, kept by hopTask
+  float response;                           // how far over its threshold it has gone lately (fades)
 };
 static Path path[MAXP];
 static int nPaths;
@@ -75,6 +88,7 @@ static void hopTask(void *) {
     current = -1;
     esp_wifi_set_channel(path[i].channel, WIFI_SECOND_CHAN_NONE);
     hopAt = millis();
+    uint32_t before = path[i].count;
     current = i;
     // A probe request addressed to the router, offering only OFDM rates, so its replies
     // use the modulation that carries CSI.
@@ -85,15 +99,41 @@ static void hopTask(void *) {
     memcpy(f + 16, path[i].bssid, 6);
     const uint8_t body[] = {0, 0, 1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c};
     memcpy(f + 24, body, sizeof body);
-    while (millis() - hopAt < DWELL_MS) {
+    uint32_t dwell = path[i].dwell ? path[i].dwell : DWELL_MS;
+    while (millis() - hopAt < dwell) {
       esp_wifi_80211_tx(WIFI_IF_STA, f, 24 + sizeof body, true);
       vTaskDelay(pdMS_TO_TICKS(POKE_MS));
     }
+    path[i].visitMs += millis() - hopAt;
+    path[i].visitReadings += path[i].count - before;
+  }
+}
+
+// Share the round between the paths by how much each is worth: readings a second while on it,
+// times (1 + how strongly it has responded to movement lately). Every MIN_DWELL_MS at least.
+static void rebalance() {
+  if (nPaths < 2) return;
+  float score[MAXP], tot = 0;
+  for (int i = 0; i < nPaths; i++) {
+    Path &p = path[i];
+    float rate = p.visitMs ? 1000.0f * p.visitReadings / p.visitMs : 0;
+    score[i] = rate * (1 + p.response);
+    tot += score[i];
+    p.visitMs = 0;
+    p.visitReadings = 0;
+  }
+  uint32_t spare = nPaths * (DWELL_MS - MIN_DWELL_MS);
+  for (int i = 0; i < nPaths; i++) {
+    path[i].dwell = MIN_DWELL_MS + (tot > 0 ? (uint32_t)(spare * score[i] / tot) : DWELL_MS - MIN_DWELL_MS);
+    Serial.printf("dwell %s: %u ms (score %.1f, response %.2f)\n", path[i].name, (unsigned)path[i].dwell, score[i],
+                  path[i].response);
   }
 }
 
 // How much one path is changing: per sub-carrier standard deviation over the last 2 s,
-// relative to its level, averaged (percent). -1 if too few readings.
+// relative to its level (percent), averaged over the TOP sub-carriers that change most. A
+// body moving changes some sub-carriers far more than others, and averaging all 64 diluted
+// it. -1 if too few readings.
 static float movement(int p, int *n) {
   static float r[HIST][SUB];
   static uint32_t at[HIST];
@@ -109,7 +149,7 @@ static float movement(int p, int *n) {
   for (int i = 0; i < filled; i++) if (now - at[i] < WINDOW_MS) idx[m++] = i;
   *n = m;
   if (m < 10) return -1;
-  float tot = 0;
+  static float rel[SUB];
   int used = 0;
   for (int k = 0; k < SUB; k++) {
     float mean = 0, v = 0;
@@ -117,13 +157,29 @@ static float movement(int p, int *n) {
     mean /= m;
     if (mean < 0.2f) continue;
     for (int j = 0; j < m; j++) v += (r[idx[j]][k] - mean) * (r[idx[j]][k] - mean);
-    tot += sqrtf(v / m) / mean;
-    used++;
+    rel[used++] = sqrtf(v / m) / mean;
   }
-  return used ? 100 * tot / used : -1;
+  if (!used) return -1;
+  int top = used < TOP ? used : TOP;
+  float tot = 0;
+  for (int a = 0; a < top; a++) {           // the largest TOP, by selection
+    int b = a;
+    for (int c = a + 1; c < used; c++) if (rel[c] > rel[b]) b = c;
+    float t = rel[a]; rel[a] = rel[b]; rel[b] = t;
+    tot += rel[a];
+  }
+  return 100 * tot / top;
 }
 
-static float threshold(const Path &p) { return p.baseline + fmaxf(1.5f, 0.5f * p.baseline); }
+// Over this, a path turns on. After a 30 s calibration: 3 standard deviations of its still
+// level above it (at least 1); otherwise half as much again (at least 1.5).
+static float threshold(const Path &p) {
+  return p.baseline + (p.sd > 0 ? fmaxf(1.0f, 3 * p.sd) : fmaxf(1.5f, 0.5f * p.baseline));
+}
+// It turns off only after CLEAR readings in a row under this, halfway back to the still level,
+// so a score wavering around the threshold doesn't flick it on and off.
+static float lowLine(const Path &p) { return p.baseline + 0.5f * (threshold(p) - p.baseline); }
+static const int CLEAR = 10;                // readings, 100 ms apart
 
 // ---- screen ------------------------------------------------------------------------------
 static int W, H;
@@ -140,10 +196,10 @@ static void drawTop(const char *l1, const char *l2, uint16_t bg) {
 }
 
 static void drawState(const char *text, uint16_t bg) {
-  static const char *last;
+  static char last[24];
   static uint16_t lastBg;
-  if (text == last && bg == lastBg) return;
-  last = text;
+  if (!strcmp(text, last) && bg == lastBg) return;
+  strlcpy(last, text, sizeof last);
   lastBg = bg;
   M5.Display.fillRoundRect(6, STATE_Y, W - 12, STATE_H, 10, bg);
   M5.Display.setTextColor(TFT_WHITE, bg);
@@ -154,7 +210,7 @@ static void drawState(const char *text, uint16_t bg) {
 
 // One row per path: its name, and a bar of its movement against its own threshold (the
 // white mark), red when over.
-static void drawPath(int i, float m, bool calibrating) {
+static void drawPath(int i, float m, bool calibrating, bool on) {
   // Drawn in place (the label once, then the bar's two parts), so nothing flickers.
   static bool labelled[MAXP];
   int y = ROWS_Y + i * ROW_H;
@@ -171,18 +227,19 @@ static void drawPath(int i, float m, bool calibrating) {
   M5.Display.drawRect(bx, by, bw, bh, TFT_DARKGREY);
   float thr = threshold(path[i]), full = calibrating ? 10 : 2 * thr;
   int w = m < 0 ? 0 : (int)(fminf(m / full, 1) * (bw - 2));
-  M5.Display.fillRect(bx + 1, by + 1, w, bh - 2, calibrating ? TFT_DARKGREY : m > thr ? TFT_RED : TFT_GREEN);
+  M5.Display.fillRect(bx + 1, by + 1, w, bh - 2, calibrating ? TFT_DARKGREY : on ? TFT_RED : TFT_GREEN);
   M5.Display.fillRect(bx + 1 + w, by + 1, bw - 2 - w, bh - 2, TFT_BLACK);
   if (!calibrating) M5.Display.drawFastVLine(bx + bw / 2, by + 1, bh - 2, TFT_WHITE);
 }
 
 // Two buttons along the bottom of the radar screen.
 static const int BTN_Y = 272, BTN_H = 42;
-static void drawButton(int x, int w, const char *label, uint16_t bg) {
+static void drawButton(int x, int w, const char *label, uint16_t bg,
+                       const lgfx::IFont *font = &fonts::FreeSansBold9pt7b) {
   M5.Display.fillRoundRect(x, BTN_Y, w, BTN_H, 8, bg);
   M5.Display.setTextColor(TFT_WHITE, bg);
   M5.Display.setTextDatum(middle_center);
-  M5.Display.setFont(&fonts::FreeSansBold9pt7b);
+  M5.Display.setFont(font);
   M5.Display.drawString(label, x + w / 2, BTN_Y + BTN_H / 2);
 }
 
@@ -209,12 +266,33 @@ static const char *testStep() {
 }
 
 // ---- main ----------------------------------------------------------------------------------
-static int calibN;                          // > 0 while learning the still level
-static const int CALIB_SAMPLES = 30;
+static int calibN, calibLen;                // calibN > 0 while learning the still level, for calibLen readings
+static bool calibSpread;                    // a 30 s calibration: learn the spread too
+static const int CALIB_SKIP = 5;            // the first readings, while the window refills
 
-static void startCalibration() {
+static void startCalibration(int seconds) {
   calibN = 1;
-  for (int i = 0; i < nPaths; i++) path[i].calibSum = 0;
+  calibLen = seconds * 10;
+  calibSpread = seconds >= 30;
+  for (int i = 0; i < nPaths; i++) {
+    Path &p = path[i];
+    p.calibSum = p.calibSq = 0;
+    p.calibCount = 0;
+    p.on = false;
+    p.below = 0;
+  }
+}
+
+static void finishCalibration() {
+  for (int i = 0; i < nPaths; i++) {
+    Path &p = path[i];
+    if (!p.calibCount) continue;
+    float mean = p.calibSum / p.calibCount;
+    p.baseline = mean;
+    p.sd = calibSpread ? sqrtf(fmaxf(0, p.calibSq / p.calibCount - mean * mean)) : 0;
+    Serial.printf("calibrated %s: still %.2f, spread %.2f, threshold %.2f\n", p.name, p.baseline, p.sd, threshold(p));
+  }
+  calibN = 0;
 }
 
 // ---- input: touch, or serial commands for testing ----------------------------------------
@@ -232,6 +310,8 @@ static bool clicked(int &x, int &y) {
       if (!strcmp(line, "shot")) screenshot();
       if (!strcmp(line, "test")) testStart = millis();
       if (!strcmp(line, "log")) logging = !logging;
+      if (!strcmp(line, "cal")) startCalibration(3);
+      if (!strcmp(line, "cal30")) startCalibration(30);
       if (!strncmp(line, "tap ", 4)) sscanf(line + 4, "%d %d", &fakeX, &fakeY);
       len = 0;
     } else if (len < 23) line[len++] = c;
@@ -374,6 +454,14 @@ static void findPaths() {
   }
 }
 
+// Three along the bottom: the two calibrations and Networks.
+static const int BW = 72;
+static void drawRadarButtons() {
+  drawButton(6, BW, "Cal 3 s", TFT_DARKGREY, &fonts::Font2);
+  drawButton(6 + BW + 6, BW, "Cal 30 s", TFT_DARKGREY, &fonts::Font2);
+  drawButton(6 + 2 * (BW + 6), BW, "Networks", TFT_DARKCYAN, &fonts::Font2);
+}
+
 void setup() {
   M5.begin();
   Serial.begin(115200);
@@ -404,15 +492,15 @@ void setup() {
   char s[48];
   snprintf(s, sizeof s, "%d Wi-Fi paths. No camera, no mic.", nPaths);
   drawTop("Wi-Fi radar", s, TFT_NAVY);
-  drawButton(6, W / 2 - 9, "Recalibrate", TFT_DARKGREY);
-  drawButton(W / 2 + 3, W / 2 - 9, "Networks", TFT_DARKCYAN);
-  startCalibration();
+  drawRadarButtons();
+  startCalibration(3);
 }
 
 void loop() {
   int tx, ty;
   if (clicked(tx, ty) && ty >= BTN_Y) {
-    if (tx < W / 2) startCalibration();
+    if (tx < 6 + BW + 3) startCalibration(3);
+    else if (tx < 6 + 2 * BW + 9) startCalibration(30);
     else {                                    // stop hopping and poking, then choose again
       esp_wifi_set_promiscuous(false);
       esp_wifi_set_csi(false);
@@ -434,19 +522,32 @@ void loop() {
     Path &p = path[i];
     p.last = m;
     if (m >= 0) {
-      if (calibN) { if (calibN > 5) p.calibSum += m; }
-      else if (m > threshold(p)) p.lastOver = millis();
-      else p.baseline += 0.005f * (m - p.baseline);
+      if (calibN) {
+        if (calibN > CALIB_SKIP) { p.calibSum += m; p.calibSq += m * m; p.calibCount++; }
+      } else if (m > threshold(p)) {
+        // How far over, in units of its own margin: 1 at the threshold, 3 for three times as far.
+        p.response = fmaxf(p.response, fminf(5, (m - p.baseline) / (threshold(p) - p.baseline)));
+        p.on = true;
+        p.below = 0;
+      } else if (m < lowLine(p)) {
+        if (p.on && ++p.below >= CLEAR) { p.on = false; p.below = 0; }
+      } else {
+        p.below = 0;                          // between the lines: stay as it is
+      }
+      if (!calibN && !p.on) p.baseline += 0.005f * (m - p.baseline);
     }
-    if (!calibN && p.lastOver && millis() - p.lastOver < 1500) seen = true;
-    drawPath(i, m, calibN);
-    o += snprintf(out + o, sizeof out - o, "  %d:%.1f/%.1f(%d)", i, m, calibN ? 0 : threshold(p), n);
+    if (!calibN && p.on) seen = true;
+    drawPath(i, m, calibN, p.on);
+    o += snprintf(out + o, sizeof out - o, "  %d:%.1f/%.1f%s(%d)", i, m, calibN ? 0 : threshold(p), p.on ? "*" : "", n);
   }
-  if (calibN && ++calibN > CALIB_SAMPLES) {
-    for (int i = 0; i < nPaths; i++) path[i].baseline = path[i].calibSum / (CALIB_SAMPLES - 5);
-    calibN = 0;
-  }
-  const char *state = calibN ? "Keep still..." : seen ? "I see you!" : "All quiet";
+  if (calibN && ++calibN > calibLen) finishCalibration();
+  for (int i = 0; i < nPaths; i++) path[i].response *= 0.999f;   // fades, half-life about 70 s
+  static uint32_t lastRebalance;
+  if (!lastRebalance) lastRebalance = millis();
+  if (millis() - lastRebalance >= REBALANCE_MS) { lastRebalance = millis(); rebalance(); }
+  char still[24];
+  snprintf(still, sizeof still, "Still %ds", (calibLen - calibN) / 10 + 1);
+  const char *state = calibN ? (calibSpread ? still : "Keep still...") : seen ? "I see you!" : "All quiet";
   uint16_t bg = calibN ? TFT_DARKGREY : seen ? TFT_RED : TFT_DARKGREEN;
   const char *step = testStep();
   if (step) { state = step; bg = strstr(step, "WALK") ? TFT_ORANGE : TFT_BLUE; }
