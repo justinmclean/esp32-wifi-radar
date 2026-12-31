@@ -5,6 +5,8 @@ microphone, no motion sensor (the CoreS3 SE has none of those). It doesn't conne
 anything and needs no passwords. It uses the Wi-Fi links between itself and your own
 routers and phone hotspot, and notices when a body disturbs them.
 
+![The radar screen saying All quiet with nobody moving, and I see you! when someone walks past](docs/screens.png)
+
 It was written with an AI coding assistant, which found that the ESP32-S3 exposes Wi-Fi
 channel state information, worked out how to get a steady stream of it without connecting
 to a network, and tested it on the device.
